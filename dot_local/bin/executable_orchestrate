@@ -1,0 +1,713 @@
+#!/usr/bin/env bash
+## orchestrate: start the coordinator that runs every todo of a Vikunja project.
+## The loop itself is the todo-run skill, this only picks the model and the
+## effort, so nothing has to be remembered at the prompt. Each todo names the
+## paths it works in, so the coordinator runs in a directory of its own per
+## project (under ~/.local/state/orchestrate), never in $PWD: a chat or repo
+## dir would load that dir's CLAUDE.md and keep the transcript there. A lock
+## in that directory stops a second coordinator for the same project.
+##
+## A project is completed when it has no open todos and none of its Land:
+## review features waits for its merge: `orchestrate --complete` (the
+## coordinator runs it at the end) and every coordinator exit then write the
+## file completed in its directory. The second check is review-wait.py of the
+## specific-todo-run skill (exit 0 nothing waits, 1 one waits, 2 a fault), so
+## a deploy sprint After: it never starts before the user merged. A fault
+## keeps the project open too. Without the script only the todos count. A
+## project whose description has lines
+## "After: OTHER/PROJECT" waits for those files before it starts claude, by
+## polling once a minute, so the wait costs no tokens. A dependency whose
+## file is there counts as completed even when its project is gone from
+## Vikunja. Every start and --complete write the project's full path to the
+## file project in its directory, so the directory names its project.
+##
+## Claude Code keeps each session's scratchpad under /tmp/claude-UID, in a
+## directory named after the directory the session started in. /tmp is a
+## tmpfs, so a run that ends completed removes the one of its run directory,
+## unless a git worktree is left in it.
+##
+## --prune first completes every Vikunja or issue sprint whose run dir has no
+## file completed, no coordinator and nothing open or waiting, such as one
+## whose last pull request was merged after its run. Then it deletes a sprint
+## (a project below an effort below Orchestra) from
+## Vikunja once its file completed is DAYS old (default 5), its coordinator is
+## gone and it has no open todo, through `todo project-rm --archive`, which
+## keeps the project with its tasks and comments in the todo archive. An effort
+## this leaves with no sprint and no task goes the same way. The run
+## directories stay, for After: lines and --resume. Issue projects, Orchestra
+## itself and projects outside it are never touched. --prune also removes the
+## scratchpad of every completed run whose coordinator is gone, at once. It
+## only lists what it would do unless --yes is given.
+##
+## Each run gets a random color so it stands out from normal chats: a banner in
+## Claude's status line (works in any terminal, also over ssh) and a tinted
+## terminal background where the terminal understands OSC 11 (kitty, GNOME
+## Terminal, VS Code). Terminals that do not just ignore it.
+##
+##   orchestrate                     list projects with open agent todos
+##   orchestrate PROJECT             start a coordinator for PROJECT
+##   orchestrate --resume            list coordinator sessions of the last 90 days
+##   orchestrate --resume PROJECT    continue the newest coordinator session of PROJECT
+##   orchestrate --complete PROJECT  mark PROJECT completed, fails while it has open todos
+##                                   or a reviewed feature waits for its merge
+##   orchestrate --prune [--older-than DAYS] [--yes]
+##                                   complete finished sprints and delete old completed
+##                                   ones from Vikunja, dry run without --yes
+##   orchestrate --help              print the usage line
+##
+## --poe before PROJECT or --resume runs the coordinator and its workers on
+## Poe through claudep, where the weekly Claude limit does not apply.
+set -euo pipefail
+
+usage="usage: orchestrate [--controller claude|codex|copilot|antigravity] [--model MODEL] [--effort EFFORT] [--poe] [--codex-profile PROFILE] [--add-dir PATH] [PROJECT | --resume [PROJECT]] | --complete PROJECT | --prune [--older-than DAYS] [--yes] | --help"
+## Claude Code deletes transcripts after cleanupPeriodDays (set to 90 in settings.json)
+keep_days=90
+state_home=${XDG_STATE_HOME:-$HOME/.local/state}
+[[ $state_home = /* ]] || state_home=$HOME/.local/state
+state_root=$state_home/orchestrate
+poll_seconds=60
+
+dir_of() {
+    printf '%s/%s' "$state_root" "$(printf %s "$1" | tr -c 'A-Za-z0-9._-' -)"
+}
+
+## the full path from the first line of `todo project-show` (in $2), so a short
+## name typed at the prompt still names the right project
+name_run_dir() {
+    local path
+    path=$(sed -n '1s/^\[[^]]*\] //p' <<<"$2")
+    printf '%s\n' "${path:-$1}" >"$(dir_of "$1")/project"
+}
+
+## Claude Code's scratchpads of the sessions started in run dir $1
+scratch_of() {
+    printf '%s/claude-%s/%s' "${CLAUDE_CODE_TMPDIR:-${TMPDIR:-/tmp}}" "$(id -u)" \
+        "$(printf %s "$1" | tr -c 'A-Za-z0-9' -)"
+}
+
+## removes the scratchpads of run dir $1, with $2 empty only lists them
+scratch_count=0
+clean_scratch() {
+    local scratch
+    scratch=$(scratch_of "$1")
+    [ -d "$scratch" ] || return 0
+    ## a worktree there is still named by `git worktree list` of its repo
+    if [ -n "$(find "$scratch" -name .git -print -quit 2>/dev/null)" ]; then
+        echo "  keep $scratch: it holds a git worktree"
+        return 0
+    fi
+    if [ -z "$2" ]; then
+        echo "  would remove $scratch ($(du -sh "$scratch" 2>/dev/null | cut -f1))"
+    elif rm -rf "$scratch"; then
+        echo "  removed $scratch"
+    else
+        echo "  could not remove all of $scratch"
+        return 0
+    fi
+    scratch_count=$((scratch_count + 1))
+}
+
+## succeeds when sprint $1 is an issue sprint, by the repo name its path
+## starts with or, with $1 empty, by the name $2 of its run dir
+is_issue() {
+    local i n first
+    for i in "${issues[@]}"; do
+        n=$(printf %s "$i" | tr -c 'A-Za-z0-9._-' -)
+        if [ -n "$1" ]; then
+            first=${1%%/*}
+            [ "${first,,}" != "${i,,}" ] || return 0
+        elif [ "$2" = "$n" ] || [ "${2#"$n"-}" != "$2" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+## sub lines of `todo project-show` output as "ID TITLE"
+subs_of() {
+    sed -n 's/^  sub: \[\([0-9]*\)\] \(.*\)$/\1 \2/p' <<<"$1" | sed 's/ (archived)$//'
+}
+
+prune() {
+    local days=$1 yes=$2 now orch orch_id show epath eid etitle sid stitle dir base sprint
+    local path out name why st
+    local -A sprint_by_path=() sprint_by_dir=() path_of=() effort_of=() sprints_of=()
+    local -A gone=() emptied=()
+    local -a issues=()
+    local deleted=0 efforts=0 skipped=0 completed=0
+    now=$(date +%s)
+    ## issue projects by name from the repo map, so their hosts are never asked
+    mapfile -t issues < <(todo projects | sed -n 's/^  \[[^]]*\] \(.*\) (issues)$/\1/p')
+    orch=$(todo project-show Orchestra)
+    orch_id=$(sed -n '1s/^\[\([0-9]*\)\] .*/\1/p' <<<"$orch")
+    [ -n "$orch_id" ] || { echo "orchestrate: Orchestra is not a Vikunja project" >&2; return 1; }
+    while read -r eid etitle; do
+        show=$(todo project-show "$eid")
+        epath=$(sed -n '1s/^\[[0-9]*\] //p' <<<"$show")
+        path_of[$eid]=$epath
+        sprints_of[$eid]=
+        while read -r sid stitle; do
+            path_of[$sid]=$epath/$stitle
+            effort_of[$sid]=$eid
+            sprints_of[$eid]+=" $sid"
+            sprint_by_path[$epath/$stitle]=$sid
+            sprint_by_dir[$(basename "$(dir_of "$epath/$stitle")")]=$sid
+        done < <(subs_of "$show")
+    done < <(subs_of "$orch")
+
+    for dir in "$state_root"/*/; do
+        dir=${dir%/}
+        base=$(basename "$dir")
+        sprint=
+        [ ! -s "$dir/project" ] || sprint=$(head -n1 "$dir/project")
+        if [ ! -e "$dir/completed" ]; then
+            ## a sprint whose reviewed features landed after its run, found
+            ## before the lock so no other dir gets a lock file
+            path=
+            if [ -n "$sprint" ]; then
+                sid=${sprint_by_path[$sprint]:-}
+                if [ -n "$sid" ] && [ "$sid" != "$orch_id" ]; then
+                    path=${path_of[$sid]}
+                elif [[ $sprint == */* ]] && is_issue "$sprint" "$base"; then
+                    path=$sprint
+                fi
+            else
+                sid=${sprint_by_dir[$base]:-}
+                [ -z "$sid" ] || [ "$sid" = "$orch_id" ] || path=${path_of[$sid]}
+            fi
+            [ -n "$path" ] || continue
+            exec 8>>"$dir/lock"
+            if ! flock -n 8; then
+                exec 8>&-
+                continue
+            fi
+            st=0
+            out=$(completable "$path" "$path" 2>&1) || st=$?
+            if [ "$st" -ne 0 ]; then
+                ## open todos or a waiting review are no news, a fault is
+                if [ "$st" -ne 1 ]; then
+                    out=$(tail -n1 <<<"$out")
+                    echo "  skip $path: ${out#orchestrate: }"
+                    skipped=$((skipped + 1))
+                fi
+                exec 8>&-
+                continue
+            fi
+            completed=$((completed + 1))
+            if [ -z "$yes" ]; then
+                echo "  would complete $path"
+                exec 8>&-
+                continue
+            fi
+            date '+%F %T' >"$dir/completed"
+            echo "  completed $path"
+        else
+            ## held while this dir is handled, so no coordinator starts on it meanwhile
+            exec 8>>"$dir/lock"
+            if ! flock -n 8; then
+                exec 8>&-
+                echo "  skip $base: its coordinator is running"
+                skipped=$((skipped + 1))
+                continue
+            fi
+        fi
+        clean_scratch "$dir" "$yes"
+        if [ -e "$dir/pruned" ] || [ $((now - $(stat -c %Y "$dir/completed"))) -lt $((days * 86400)) ]; then
+            exec 8>&-
+            continue
+        fi
+        if [ -n "$sprint" ]; then
+            sid=${sprint_by_path[$sprint]:-}
+        else
+            sid=${sprint_by_dir[$base]:-}
+        fi
+        name=${sprint:-$base}
+        if [ -z "$sid" ] || [ "$sid" = "$orch_id" ]; then
+            if is_issue "$sprint" "$base"; then
+                why="an issue project"
+            elif [ -z "$sprint" ]; then
+                why="no sprint under Orchestra has this directory"
+            elif [[ $sprint =~ ^Orchestra/[^/]+/[^/]+$ ]]; then
+                why="gone from Vikunja already"
+            elif [ "${sprint%%/*}" = Orchestra ]; then
+                why="not a sprint below an effort"
+            else
+                why="not under Orchestra"
+            fi
+            echo "  skip $name: $why"
+            skipped=$((skipped + 1))
+            exec 8>&-
+            continue
+        fi
+        path=${path_of[$sid]}
+        if [ -n "${gone[$sid]:-}" ]; then
+            exec 8>&-
+            continue
+        fi
+        if ! out=$(todo list -p "$sid" 2>&1); then
+            echo "  skip $path: $(tail -n1 <<<"$out")"
+            skipped=$((skipped + 1))
+        elif [ "$out" != "No open tasks." ]; then
+            echo "  skip $path: it has open todos"
+            skipped=$((skipped + 1))
+        elif out=$(todo project-rm "$sid" --archive ${yes:+--yes} 2>&1); then
+            echo "  $(head -n1 <<<"$out")"
+            gone[$sid]=1
+            emptied[${effort_of[$sid]}]=1
+            deleted=$((deleted + 1))
+            [ -z "$yes" ] || : >"$dir/pruned"
+        else
+            echo "  skip $path: $(tail -n1 <<<"$out")"
+            skipped=$((skipped + 1))
+        fi
+        exec 8>&-
+    done
+
+    for eid in $(printf '%s\n' "${!emptied[@]}" | sort -n); do
+        for sid in ${sprints_of[$eid]}; do
+            [ -n "${gone[$sid]:-}" ] || continue 2
+        done
+        if ! out=$(todo list -p "$eid" --all 2>&1); then
+            echo "  skip ${path_of[$eid]}: $(tail -n1 <<<"$out")"
+            skipped=$((skipped + 1))
+            continue
+        elif [ "$out" != "No tasks." ]; then
+            echo "  keep ${path_of[$eid]}: it has tasks"
+            continue
+        fi
+        if [ -z "$yes" ]; then
+            ## its sprints are still there in a dry run, so project-rm would refuse it
+            echo "  Would delete: [$eid] ${path_of[$eid]} (0 task(s))"
+        elif out=$(todo project-rm "$eid" --archive --yes 2>&1); then
+            echo "  $(head -n1 <<<"$out")"
+        else
+            echo "  skip ${path_of[$eid]}: $(tail -n1 <<<"$out")"
+            skipped=$((skipped + 1))
+            continue
+        fi
+        efforts=$((efforts + 1))
+    done
+
+    if [ -n "$yes" ]; then
+        echo "orchestrate: completed $completed sprint(s), deleted $deleted sprint(s) and $efforts effort(s), removed $scratch_count scratchpad dir(s), skipped $skipped"
+    else
+        echo "orchestrate: would complete $completed sprint(s), would delete $deleted sprint(s) and $efforts effort(s) and remove $scratch_count scratchpad dir(s), skipped $skipped, re-run with --yes to apply"
+    fi
+}
+
+## review-wait.py of the specific-todo-run skill, which may not be deployed yet
+claude_skill=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/specific-todo-run
+codex_skill=$HOME/.agents/skills/specific-todo-run
+review_wait=$claude_skill/scripts/review-wait.py
+[ -f "$review_wait" ] || review_wait=$codex_skill/scripts/review-wait.py
+
+## succeeds when project $1 (its full path in $2) may be completed, else says
+## why on stderr and returns 1 for open todos or a waiting review, 2 for a fault
+completable() {
+    local open out st=0
+    open=$(todo list -p "$1") || return 2
+    if [ "$open" != "No open tasks." ]; then
+        echo "orchestrate: $1 still has open todos" >&2
+        return 1
+    fi
+    [ -e "$review_wait" ] || return 0
+    ## its JSON is one line on stdout, a warning or its error is on stderr
+    if command -v uv >/dev/null; then
+        out=$(uv run -q "$review_wait" "$2" 2>&1) || st=$?
+    else
+        out=$(python3 "$review_wait" "$2" 2>&1) || st=$?
+    fi
+    case $st in
+        0) return 0 ;;
+        1)
+            grep -v '^{' <<<"$out" >&2 || true
+            echo "orchestrate: $1 waits for the merge of its reviewed features" >&2
+            jq -rR 'fromjson? | .waiting[] | "  \(.feature) in \(.repo): \(.pr // "no open pull request")"' \
+                <<<"$out" >&2 || true
+            return 1
+            ;;
+        *)
+            ## an unknown state must not complete a sprint
+            echo "orchestrate: $1 stays open, review-wait.py failed with exit $st: $(tail -n1 <<<"$out")" >&2
+            return 2
+            ;;
+    esac
+}
+
+complete() {
+    local path f
+    f=$(dir_of "$1")/project
+    path=$1
+    [ ! -s "$f" ] || path=$(head -n1 "$f")
+    completable "$1" "$path" || return 1
+    mkdir -p "$(dir_of "$1")"
+    date '+%F %T' >"$(dir_of "$1")/completed"
+    echo "orchestrate: $1 is completed"
+}
+
+## hue in degrees, saturation and lightness in percent, prints #rrggbb
+hsl() {
+    awk -v h="$1" -v s="$2" -v l="$3" '
+        function f(n,   k, a, m) {
+            k = (n + h / 30) % 12
+            a = s * (l < 1 - l ? l : 1 - l)
+            m = k - 3
+            if (9 - k < m) m = 9 - k
+            if (m > 1) m = 1
+            if (m < -1) m = -1
+            return l - a * m
+        }
+        BEGIN { s /= 100; l /= 100; printf "#%02x%02x%02x", f(0) * 255 + .5, f(8) * 255 + .5, f(4) * 255 + .5 }'
+}
+
+## one line per session, newest first: mtime, project, session id, the cwd it started in
+sessions() {
+    find "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects" -maxdepth 2 -name '*.jsonl' -mtime "-$keep_days" -printf '%T@ %p\n' |
+        sort -rn |
+        while read -r mtime file; do
+            title=$(grep -m1 -o '"customTitle":"orchestrate [^"]*"' "$file") || continue
+            cwd=$(grep -m1 -o '"cwd":"[^"]*"' "$file") || continue
+            printf '%s\t%s\t%s\t%s\n' "${mtime%.*}" "${title#*orchestrate }" \
+                "$(basename "$file" .jsonl)" "${cwd#*:}"
+        done | sed 's/"//g'
+}
+
+controller=
+model=
+effort=
+poe=0
+codex_profile=
+add_dirs=()
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --controller|--model|--effort|--codex-profile|--add-dir)
+            [ "$#" -ge 2 ] && [ -n "$2" ] && [[ $2 != -* ]] || { echo "$usage" >&2; exit 2; }
+            case $1 in
+                --controller) controller=$2 ;;
+                --model) model=$2 ;;
+                --effort) effort=$2 ;;
+                --codex-profile) codex_profile=$2 ;;
+                --add-dir)
+                    [ -d "$2" ] || { echo "orchestrate: not a directory: $2" >&2; exit 2; }
+                    add_dirs+=(--add-dir "$(realpath -e -- "$2")")
+                    ;;
+            esac
+            shift 2
+            ;;
+        --poe) poe=1; shift ;;
+        *) break ;;
+    esac
+done
+case $controller in
+    ""|claude|codex|copilot|antigravity) ;;
+    *) echo "orchestrate: unknown controller $controller" >&2; exit 2 ;;
+esac
+
+if [ "${1:-}" = --prune ]; then
+    shift
+    days=5
+    yes=
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --older-than)
+                [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
+                days=$2
+                shift 2
+                ;;
+            --yes)
+                yes=1
+                shift
+                ;;
+            *)
+                echo "$usage" >&2
+                exit 2
+                ;;
+        esac
+    done
+    [[ $days =~ ^[0-9]+$ ]] || { echo "orchestrate: --older-than takes a whole number of days" >&2; exit 2; }
+    prune "$days" "$yes"
+    exit
+fi
+
+case "${1:-}" in
+    -h | --help)
+        echo "$usage"
+        exit 0
+        ;;
+    --complete | --resume) name=${2:-} ;;
+    *) name=${1:-} ;;
+esac
+## todo orchestrable answers a flag with its help and exit 0, which would start
+## a coordinator with the flag as its project
+case "$name" in
+    -*)
+        echo "orchestrate: not a project: $name" >&2
+        echo "$usage" >&2
+        exit 2
+        ;;
+esac
+
+if [ "${1:-}" = --complete ]; then
+    [ $# -eq 2 ] || { echo "$usage" >&2; exit 2; }
+    show=$(todo project-show "$2")
+    mkdir -p "$(dir_of "$2")"
+    name_run_dir "$2" "$show"
+    complete "$2"
+    exit
+fi
+
+resume_id=
+resume_interactive=
+if [ "${1:-}" = --resume ]; then
+    if [ $# -eq 1 ]; then
+        {
+            sessions 2>/dev/null || true
+            if [ -d "$state_root" ]; then
+                find "$state_root" -mindepth 2 -maxdepth 2 -name controller.json -mtime "-$keep_days" |
+                    while IFS= read -r file; do
+                        [ -s "${file%/*}/project" ] || continue
+                        id=$(jq -r 'select(.backend != "claude") | .session_id // empty' "$file")
+                        backend=$(jq -r .backend "$file")
+                        if [ -z "$id" ]; then
+                            [ "$(jq -r '.interactive // false' "$file")" = true ] || continue
+                            id="latest in run directory"
+                        fi
+                        printf '%s\t%s\t%s\t%s\n' "$(stat -c %Y "$file")" \
+                            "$(cat "${file%/*}/project") [$backend]" "$id" "${file%/*}"
+                    done
+            fi
+        } | sort -rn | while IFS=$'\t' read -r mtime project id cwd; do
+            printf '%s  %-20s %s  %s\n' "$(date -d "@$mtime" '+%F %R')" "$project" "$id" "$cwd"
+        done
+        exit 0
+    fi
+    [ $# -eq 2 ] || { echo "$usage" >&2; exit 2; }
+    project=$2
+    resume_record=$(dir_of "$project")/controller.json
+    if [ -s "$resume_record" ]; then
+        saved_backend=$(jq -er .backend "$resume_record")
+        controller=${controller:-$saved_backend}
+        codex_profile=${codex_profile:-$(jq -r '.codex_profile // empty' "$resume_record")}
+        if [ "$controller" = "$saved_backend" ]; then
+            resume_cwd=$(jq -r '.cwd // empty' "$resume_record")
+            resume_id=$(jq -r '.session_id // empty' "$resume_record")
+            resume_interactive=$(jq -r '.interactive // empty' "$resume_record")
+            model=${model:-$(jq -r '.model // empty' "$resume_record")}
+            effort=${effort:-$(jq -r '.effort // empty' "$resume_record")}
+            if [ "$poe" = 0 ]; then
+                poe=$(jq -r '.poe // 0' "$resume_record")
+            fi
+        fi
+    fi
+    if [ -z "$resume_id" ] && [ "${controller:-claude}" = claude ] && [ ! -s "$resume_record" ]; then
+        line=$(sessions | awk -F'\t' -v p="$project" '$2 == p && !found {print; found=1}')
+        IFS=$'\t' read -r _ _ resume_id resume_cwd <<<"$line"
+    fi
+    if [ -z "$resume_id" ] && [ ! -s "$resume_record" ]; then
+        echo "orchestrate: no session for $project in the last $keep_days days" >&2
+        exit 1
+    fi
+else
+    ## with no project, list what can be orchestrated
+    if [ $# -eq 0 ]; then
+        exec todo orchestrable
+    fi
+    [ $# -eq 1 ] || { echo "$usage" >&2; exit 2; }
+    project=$1
+    ## only projects planned for agents, so a typo or Inbox never starts a run
+    todo orchestrable "$project" >/dev/null
+fi
+
+controller=${controller:-claude}
+claude_cmd=claude
+[ "$poe" = 0 ] || claude_cmd=claudep
+skill_dir=$claude_skill
+if [ "$controller" != claude ]; then
+    skill_dir=$codex_skill
+elif [ "${#add_dirs[@]}" -gt 0 ]; then
+    echo "orchestrate: --add-dir requires a Codex, Copilot, or Antigravity controller" >&2
+    exit 2
+fi
+agent_run=$skill_dir/scripts/agent-run.py
+
+run_dir=$(dir_of "$project")
+mkdir -p "$run_dir"
+## held until this script exits, claude gets the fd closed (9>&- below) so a
+## detached worker process can never keep the lock alive after the run
+exec 9>"$run_dir/lock"
+if ! flock -n 9; then
+    echo "orchestrate: a coordinator for $project is already running" >&2
+    exit 1
+fi
+## it has open todos again, so an old marker would be a lie
+[ "${1:-}" = --resume ] || rm -f "$run_dir/completed" "$run_dir/pruned"
+
+show=$(todo project-show "$project" 2>/dev/null) || show=
+name_run_dir "$project" "$show"
+
+needs=()
+if [ "${1:-}" != --resume ] || [ -z "$resume_id" ]; then
+    while read -r key dep; do
+        [ "$key" = After: ] || continue
+        ## a pruned dependency is gone from Vikunja but still completed
+        [ -e "$(dir_of "$dep")/completed" ] || todo project-show "$dep" >/dev/null
+        needs+=("$dep")
+    done <<<"$show"
+fi
+## claude only finds a session from the directory it was started in, so a
+## session from before the run dirs existed resumes where it started
+cd "${resume_cwd:-$run_dir}"
+export ORCHESTRATE_RUN_DIR="$run_dir" ORCHESTRATE_POE="$poe"
+export ORCHESTRATE_SKILL_DIR="$skill_dir" ORCHESTRATE_CODEX_PROFILE="$codex_profile"
+
+## any hue, a dark and muted background so Claude's dark theme fits, the
+## banner accent the same hue but light
+hue=$((RANDOM % 360))
+bg=$(hsl "$hue" $((30 + RANDOM % 30)) $((7 + RANDOM % 6)))
+accent=$(hsl "$hue" 80 72)
+rgb() { printf '%d;%d;%d' "0x${1:1:2}" "0x${1:3:2}" "0x${1:5:2}"; }
+
+label=$project
+[ "$claude_cmd" = claude ] || label="$project on Poe"
+banner="printf '\\033[1;38;2;0;0;0;48;2;$(rgb "$accent")m orchestrate %s \\033[0m' $(printf %q "$label")"
+## the claude.ai limits say nothing about a run on Poe
+limits='l=$(~/.claude/bin/claude-statusline); [ -z "$l" ] || printf " %s" "$l"'
+[ "$claude_cmd" = claude ] || limits=:
+stop_hook='python3 "${ORCHESTRATE_SKILL_DIR}/scripts/agent-run.py" stop-guard'
+settings=$(jq -cn --arg cmd "$banner; $limits" --arg stop "$stop_hook" \
+    '{statusLine: {type: "command", command: $cmd, refreshInterval: 60},
+      hooks: {Stop: [{hooks: [{type: "command", command: $stop, timeout: 25}]}]}}')
+
+## tmux and screen swallow or mangle OSC 11, the linux console has no use for it
+if [ -t 1 ] && [ -z "${TMUX:-}" ] && [ -z "${STY:-}" ] && [ "${TERM:-dumb}" != dumb ] && [ "${TERM:-}" != linux ]; then
+    settings=$(jq -c '. + {theme: "dark"}' <<<"$settings")
+    printf '\033]11;%s\007' "$bg"
+    ## OSC 111 puts the terminal's own background back
+    trap 'printf "\033]111\007"' EXIT
+fi
+
+if [ ${#needs[@]} -gt 0 ]; then
+    echo "orchestrate: $project starts after ${needs[*]}"
+    echo "  checks every $poll_seconds s with no AI and no tokens, Ctrl-C stops"
+    started=$(date +%s)
+    while :; do
+        left=()
+        for dep in "${needs[@]}"; do
+            [ -e "$(dir_of "$dep")/completed" ] || left+=("$dep")
+        done
+        [ ${#left[@]} -gt 0 ] || break
+        line="  waiting for ${left[*]}, $((($(date +%s) - started) / 60)) min so far, next check $(date -d "+$poll_seconds sec" +%R)"
+        if [ -t 1 ]; then
+            printf '\r\033[K%s' "$line"
+        else
+            echo "$line"
+        fi
+        sleep "$poll_seconds"
+    done
+    [ -t 1 ] && printf '\r\033[K'
+    echo "orchestrate: ${needs[*]} completed, starting $project"
+fi
+
+[ -f "$agent_run" ] || { echo "orchestrate: missing $agent_run" >&2; exit 1; }
+status=0
+export ORCHESTRATE_RUN_SINCE_NS
+ORCHESTRATE_RUN_SINCE_NS=$(date +%s%N)
+python3 "$agent_run" watch --parent-pid "$$" --since-ns "$ORCHESTRATE_RUN_SINCE_NS" 9>&- </dev/null >/dev/null 2>&1 &
+prompt="Run the $project todos. Load the specific-todo-run skill from $skill_dir/SKILL.md and reconcile recorded workers before starting any."
+if [ "$controller" = codex ]; then
+    if [ ! -t 0 ] || [ ! -t 1 ]; then
+        echo "orchestrate: the Codex controller needs an interactive terminal" >&2
+        exit 2
+    fi
+    args=()
+    if [ -n "$resume_id" ]; then
+        args+=(resume --include-non-interactive)
+    elif [ -n "$resume_interactive" ]; then
+        args+=(resume --last)
+    fi
+    if [ -n "$codex_profile" ]; then
+        args+=(--profile "$codex_profile")
+    else
+        args+=(--dangerously-bypass-approvals-and-sandbox)
+        export ORCHESTRATE_LAST_START="$HOME/.local/state/orchestrate/last-start"
+    fi
+    stop_hook_literal=$(jq -cn --arg value "$stop_hook" '$value')
+    args+=(-c "hooks.Stop=[{hooks=[{type=\"command\",command=$stop_hook_literal,timeout=25}]}]")
+    [ -z "$model" ] || args+=(--model "$model")
+    [ -z "$effort" ] || args+=(-c "model_reasoning_effort=$(jq -cn --arg value "$effort" '$value')")
+    mkdir -p "$state_root/worktrees"
+    args+=(--add-dir "$state_root/worktrees" "${add_dirs[@]}")
+    if [[ "${show%%$'\n'*}" =~ ^\[([^]/]+/[^]/]+/[^]/]+)\] ]]; then
+        repo=${BASH_REMATCH[1]}
+        if checkout=$(python3 "$skill_dir/scripts/worker.py" checkout "$repo" 2>/dev/null); then
+            args+=(--add-dir "$checkout")
+        fi
+    fi
+    preference_locks=$HOME/.local/state/agent-tools/user-data-locks
+    if [ -d "$preference_locks" ]; then
+        args+=(--add-dir "$preference_locks")
+    fi
+    if [ -n "$codex_profile" ] && [ -z "${GIT_CONFIG_COUNT:-}" ]; then
+        args+=(
+            -c 'shell_environment_policy.set.GIT_CONFIG_COUNT="2"'
+            -c 'shell_environment_policy.set.GIT_CONFIG_KEY_0="url.https://github.com/.insteadOf"'
+            -c 'shell_environment_policy.set.GIT_CONFIG_VALUE_0="git@github.com:"'
+            -c 'shell_environment_policy.set.GIT_CONFIG_KEY_1="url.https://github.com/.insteadOf"'
+            -c 'shell_environment_policy.set.GIT_CONFIG_VALUE_1="ssh://git@github.com/"'
+        )
+    fi
+    uv_cache=$run_dir/.uv-cache
+    args+=(-c "shell_environment_policy.set.UV_CACHE_DIR=$(jq -cn --arg value "$uv_cache" '$value')")
+    for key in ORCHESTRATE_RUN_DIR ORCHESTRATE_RUN_SINCE_NS ORCHESTRATE_SKILL_DIR ORCHESTRATE_POE ORCHESTRATE_CODEX_PROFILE; do
+        args+=(-c "shell_environment_policy.set.$key=$(jq -cn --arg value "${!key}" '$value')")
+    done
+    if [ -n "${ORCHESTRATE_LAST_START:-}" ]; then
+        args+=(-c "shell_environment_policy.set.ORCHESTRATE_LAST_START=$(jq -cn --arg value "$ORCHESTRATE_LAST_START" '$value')")
+        start_gap_prompt='Use "$ORCHESTRATE_LAST_START" as S for the shared worker start gap.'
+    else
+        start_gap_prompt=
+    fi
+    [ -z "$resume_id" ] || args+=("$resume_id")
+    control_record=$(mktemp "$run_dir/.controller.XXXXXX")
+    jq -cn --arg id "$resume_id" --arg cwd "$PWD" --arg model "$model" --arg effort "$effort" --arg profile "$codex_profile" --argjson poe "$poe" \
+        '{backend:"codex",interactive:true,cwd:$cwd,model:$model,effort:$effort,codex_profile:$profile,poe:$poe} + (if $id == "" then {} else {session_id:$id} end)' >"$control_record"
+    mv -- "$control_record" "$run_dir/controller.json"
+    if [ -z "$resume_id" ] && [ -z "$resume_interactive" ]; then
+        args+=(-- "$prompt $start_gap_prompt")
+    elif [ -n "$resume_id" ] && [ -z "$resume_interactive" ]; then
+        args+=(-- "Resume $project. Review the outstanding maintainer decisions with me before continuing. $start_gap_prompt")
+    elif [ -n "$resume_id" ] && [ -n "$start_gap_prompt" ]; then
+        args+=(-- "$start_gap_prompt")
+    fi
+    codex "${args[@]}" 9>&- || status=$?
+elif [ "$controller" != claude ]; then
+    args=()
+    [ -z "$model" ] || args+=(--model "$model")
+    [ -z "$effort" ] || args+=(--effort "$effort")
+    [ -z "$resume_id" ] || args+=(--session "$resume_id")
+    python3 "$agent_run" controller --backend "$controller" "${args[@]}" "${add_dirs[@]}" -- "$prompt" 9>&- || status=$?
+else
+    [ "$poe" = 1 ] || claude-usage 2>&1 | grep '^weekly ' || true
+    model=${model:-opus}
+    effort=${effort:-high}
+    if [ -z "$resume_id" ]; then
+        resume_id=$(cat /proc/sys/kernel/random/uuid)
+        args=(--session-id "$resume_id" -n "orchestrate $project" "$prompt")
+    else
+        args=(--resume "$resume_id")
+    fi
+    ## Record the id before the interactive CLI takes control of the terminal.
+    control_record=$(mktemp "$run_dir/.controller.XXXXXX")
+    jq -cn --arg id "$resume_id" --arg cwd "$PWD" --arg model "$model" --arg effort "$effort" --argjson poe "$poe" --arg profile "$codex_profile" \
+        '{backend:"claude",session_id:$id,cwd:$cwd,model:$model,effort:$effort,poe:$poe,codex_profile:$profile}' >"$control_record"
+    mv -- "$control_record" "$run_dir/controller.json"
+    "$claude_cmd" --dangerously-skip-permissions --model "$model" --effort "$effort" \
+        --settings "$settings" "${args[@]}" 9>&- || status=$?
+fi
+
+## a coordinator that forgot --complete still unblocks the projects after it,
+## and a completed run needs its scratchpads no more
+if complete "$project" 2>/dev/null; then
+    clean_scratch "$run_dir" yes
+fi
+exit "$status"

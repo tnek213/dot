@@ -1,0 +1,11 @@
+[Unit]
+Description=Prune completed orchestrate sprints once per day
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=15min
+Unit=orchestrate-prune.service
+
+[Install]
+WantedBy=timers.target

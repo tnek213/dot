@@ -1,0 +1,9 @@
+[Unit]
+Description=Delete orchestrate sprints completed 5 days ago from Vikunja and remove the scratchpads of completed runs
+ConditionPathExists=%h/.local/bin/orchestrate
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/nm-online -q --timeout=30
+ExecStart=%h/.local/bin/orchestrate --prune --yes
+Nice=10
