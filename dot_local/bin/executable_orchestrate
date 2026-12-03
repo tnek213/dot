@@ -609,6 +609,35 @@ if [ ${#needs[@]} -gt 0 ]; then
 fi
 
 [ -f "$agent_run" ] || { echo "orchestrate: missing $agent_run" >&2; exit 1; }
+
+## a desktop keyring that restarts can leave SSH_AUTH_SOCK on a dead socket,
+## which fails every fetch and push of the run, so the coordinator and its
+## workers get one that answers with keys
+agent_ok() { SSH_AUTH_SOCK=$1 timeout 5 ssh-add -l >/dev/null 2>&1; }
+if ! agent_ok "${SSH_AUTH_SOCK:-}"; then
+    runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+    for sock in "$runtime/gcr/ssh" "$runtime/keyring/ssh" "$runtime/openssh_agent" "$runtime/ssh-agent.socket"; do
+        if [ -S "$sock" ] && agent_ok "$sock"; then
+            echo "orchestrate: SSH_AUTH_SOCK answers no keys, using $sock"
+            export SSH_AUTH_SOCK=$sock
+            break
+        fi
+    done
+fi
+## an issue sprint on GitHub fetches, pushes and opens pull requests, so it
+## starts only when both ways in work
+if [[ "${show%%$'\n'*}" =~ ^\[github\.com/ ]]; then
+    ## ssh -T exits 1 even when GitHub greets the key
+    greeting=$(timeout 20 ssh -T -o BatchMode=yes -o ConnectTimeout=10 git@github.com 2>&1 || true)
+    if [[ $greeting != *"successfully authenticated"* ]]; then
+        echo "orchestrate: cannot authenticate to github.com over SSH, check the SSH agent" >&2
+        exit 1
+    fi
+    if ! timeout 30 gh auth status >/dev/null 2>&1; then
+        echo "orchestrate: gh is not logged in, run gh auth login" >&2
+        exit 1
+    fi
+fi
 status=0
 export ORCHESTRATE_RUN_SINCE_NS
 ORCHESTRATE_RUN_SINCE_NS=$(date +%s%N)
